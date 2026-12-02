@@ -1,0 +1,71 @@
+name: AI review gate
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review, synchronize, labeled, unlabeled]
+  pull_request_review:
+    types: [submitted]
+
+concurrency:
+  group: ai-review-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    name: Request AI review for code PRs
+    if: >-
+      github.event_name == 'pull_request'
+      && contains(fromJSON('["opened", "reopened", "ready_for_review"]'), github.event.action)
+      && !github.event.pull_request.draft
+      && !contains(github.event.pull_request.labels.*.name, 'skip-ai-review')
+      && !contains(github.event.pull_request.labels.*.name, 'ai-review')
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            code:
+              - 'src/**'
+      - name: Add ai-review label
+        if: steps.filter.outputs.code == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh label create ai-review --repo "$GITHUB_REPOSITORY" --color "5319E7" --force
+          gh label create skip-ai-review --repo "$GITHUB_REPOSITORY" --color "BFD4F2" --force
+          gh pr edit "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --add-label ai-review
+
+  status:
+    runs-on: ubuntu-latest
+    name: Publish Cursor review status
+    needs: gate
+    if: always()
+    permissions:
+      pull-requests: read
+      statuses: write
+    steps:
+      - name: Set the cursor-review status on the PR head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REVIEWER: ${{ vars.CURSOR_REVIEWER || 'cursor[bot]' }}
+        run: |
+          pr=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json headRefOid,labels)
+          head=$(jq -r .headRefOid <<<"$pr")
+          if ! jq -e '[.labels[].name] | index("ai-review") and (index("skip-ai-review") | not)' <<<"$pr" >/dev/null; then
+            state=success; description="No Cursor review requested"
+          elif [ "$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" \
+              --jq ".[] | select(.user.login == \"$REVIEWER\" and (.body | contains(\"<!-- simbe-code-review -->\"))) | .id" | wc -l)" -gt 0 ]; then
+            state=success; description="Cursor review is in"
+          else
+            state=pending; description="Waiting for the Cursor review"
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$head" -f state="$state" -f context=cursor-review \
+            -f description="$description" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
+          echo "$state: $description ($head)"
